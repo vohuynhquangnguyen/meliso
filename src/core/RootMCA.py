@@ -56,6 +56,10 @@ class RootMCA(BaseMCA):
         self.mat_max = None
         self.mat_row_sum = None
 
+        # Min-max scaling of the matrix: 1 = per row (row i has its own offset and range; mat_min and mat_max
+        # are per-row vectors), 0 = one global offset and range. Set with `rowScaling` in exp_params.
+        self.rowScaling = 1
+
         self.x_max = None
         self.x_min = None
         self.x_sum = None
@@ -103,7 +107,9 @@ class RootMCA(BaseMCA):
             self.matRows = mat.shape[0]
             self.matCols = mat.shape[1]
 
-        self.mat, self.mat_min, self.mat_max, self.mat_row_sum = self.scaleMatrix(self.mat)
+        if self.exp_config is not None and "rowScaling" in self.exp_config["exp_params"].keys():
+            self.rowScaling = int(self.exp_config["exp_params"]["rowScaling"])
+        self.mat, self.mat_min, self.mat_max, self.mat_row_sum = self.scaleMatrix(self.mat, per_row=bool(self.rowScaling))
 
         if self.exp_config is not None:
             self.hardwareOn = self.exp_config["exp_params"]["turnOnHardware"]
@@ -130,13 +136,20 @@ class RootMCA(BaseMCA):
                 mat = mat.toarray()
         elif filename.endswith('.npy'):
             mat = np.load(filename)
+        elif filename.endswith('.npz'):
+            with np.load(filename, allow_pickle=False) as npzfile:
+                keys = list(npzfile.keys())
+                if not keys:
+                    raise Exception(f"NpzFileEmptyError: {filename} contains no arrays")
+                key = next((k for k in ("A", "matrix") if k in keys), keys[0])
+                mat = np.asarray(npzfile[key])
         elif filename.endswith('.csv'):
             mat = np.loadtxt(filename, delimiter=',')
         elif filename.endswith('.txt'):
             mat = np.loadtxt(filename, delimiter=',')
         else:
             raise Exception("MatrixFileFormatError: The file format is not supported. \
-                            Current supported formats are .mtx and .npy")
+                            Current supported formats are .mtx, .npy, .npz, .csv, and .txt")
 
         # Capture original rows and cols of the matrix before any scaling or padding is applied
         self.origMatRows = mat.shape[0]
@@ -199,12 +212,25 @@ class RootMCA(BaseMCA):
         if not os.path.isdir(decomp_folder_name):
             os.makedirs(decomp_folder_name, exist_ok=True)
 
-    def scaleMatrix(self,mat):
+    def encodeInput(self, x):
+        """Encode the input vector for the tiles; returns (encoded x, offset, scale) for Root.addCorrectionY."""
+        return self.inputEncoding.encode(x)
+
+    def scaleMatrix(self,mat, per_row=False):
         mat = mat.astype(np.float64)
         mat_row_sum = np.sum(mat, axis=1)
+        if per_row:
+            # Row i: a_s_ij = (a_ij - min_j a_ij) / range_i; mat_min and mat_max (the range) are per-row vectors.
+            mat_min = mat.min(axis=1)
+            mat_max = np.ptp(mat, axis=1)
+            mat_max[mat_max == 0] = 1.0     # constant row: scales to zeros and the reversal is still exact
+            mat = (mat - mat_min[:, None]) / mat_max[:, None]
+            return mat,mat_min,mat_max,mat_row_sum
         mat_min = mat.min()
         mat -= mat_min
-        mat_max = mat.ptp()
+        mat_max = np.ptp(mat)           # np.ptp: the ndarray.ptp() method was removed in NumPy 2.0
+        if mat_max == 0:
+            mat_max = 1.0               # constant input (e.g. x = 0): scales to zeros, the reversal is still exact
         mat /= mat_max
         return mat,mat_min,mat_max,mat_row_sum
 
@@ -248,7 +274,7 @@ class RootMCA(BaseMCA):
             cols = cols +col_padding_size
 
         if mca_cols*cell_cols - cols > cell_cols:
-            reduction = int((mca_cols*cell_cols - rows)/cell_cols)
+            reduction = int((mca_cols*cell_cols - cols)/cell_cols)
             print("WARNING: The Col matrix placement efficiency on MCA Grid is not maximized! You can reduce number of MCA Grid cols by {}".format(reduction))
 
         return mat,rows,cols
@@ -395,11 +421,14 @@ class RootMCA(BaseMCA):
 
         self.allMCAStats = self.allMCAStats.reshape((self.size,self.num_mca_stats))
 
-        writeLat = self.allMCAStats[:,4]
-        writeEnergy = self.allMCAStats[:,5]
+        # Overall statistics over the device (non-root) ranks only; the root rank holds no MCA.
+        deviceStats = np.delete(self.allMCAStats, self.ROOT_PROCESS_RANK, axis=0)
 
-        readLat= self.allMCAStats[:,6]
-        readEnergy = self.allMCAStats[:,7]
+        writeLat = deviceStats[:,4]
+        writeEnergy = deviceStats[:,5]
+
+        readLat= deviceStats[:,6]
+        readEnergy = deviceStats[:,7]
 
         print("\nOverall MCA Stats:")
         print(f"EC= {self.ERR_CORR}; writeLatency Mean = {np.mean(writeLat)} [s], stddev = {np.std(writeLat)} [s]")

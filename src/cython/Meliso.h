@@ -101,7 +101,7 @@ public:
     void loadInput(double *);
     void initializeWeights();
     void setWeights(double *);
-    void setWeightsIncremental(double *,double);
+    void setWeightsIncremental(double *,double,int);
     void getWeights();
     void matVec();
     void getResults();
@@ -120,6 +120,9 @@ public:
 
     void setDeviceVariation(double,double,double,double);
     void getDeviceVariation(int,int);
+
+    void setReadNoise(int,double);
+    void setNonlinearWrite(int);
 
     //~Meliso();
 

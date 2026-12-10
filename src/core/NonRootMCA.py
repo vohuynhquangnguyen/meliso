@@ -22,15 +22,30 @@ class NonRootMCA(BaseMCA):
         self.MIN_TOL = 0.0
         self.OLIM = 1
 
-        self.PRECISION = 1e-6
+        # Write-and-verify: a cell is accepted once its verify read is within WNV_TOLERANCE (weight units) of the
+        # target and is then neither written nor re-read; each verify is the mean of WNV_VERIFY_READS noisy reads.
+        # The loop stops when no verified weight changes in a pass (all cells accepted) or after ITER_LIMIT passes.
+        self.WNV_TOLERANCE = float(os.environ.get("WNV_TOLERANCE", 0.05))
+        self.WNV_VERIFY_READS = int(os.environ.get("WNV_VERIFY_READS", 4))
         self.ITER_LIMIT = int(os.environ.get("ITER_LIMIT", 21))
         self.OVERRIDE = int(os.environ.get("OVERRIDE", 0))
-        self.RESIDUALS_TOL = self.PRECISION*self.PRECISION
+        self.RESIDUALS_TOL = 1e-12
         self.Xiter = 0; self.Xresiduals = 0
         self.Aiter = 0; self.Aresiduals = 0
 
         self.device_type = 1
         self.interpolants = 3
+
+        # Write once, read many: the tile is programmed (W&V) when it is first received and again
+        # only when its content changes. MELISO_REENCODE=1 restores the previous behaviour of
+        # re-programming the tile on every MVM.
+        self.RE_ENCODE = int(os.environ.get("MELISO_REENCODE", 0))
+        self._programmed_A = None
+
+        # Second-order denoising (errorCorrection): lambda is chosen for every MVM by Stein's unbiased risk
+        # estimate unless DENOISE_LAMBDA fixes it (DENOISE_LAMBDA=1e-12 reproduces the paper's setting).
+        self.DENOISE_LAMBDA = float(os.environ["DENOISE_LAMBDA"]) if "DENOISE_LAMBDA" in os.environ else None
+        self.denoiseLambda = None
 
 
         if "DT" in os.environ.keys():
@@ -66,12 +81,14 @@ class NonRootMCA(BaseMCA):
             self.meliso_obj.setInterpolants(self.interpolants)
 
         if "device_config" not in self.exp_config.keys():
-            raise Exception("ExperimentConfigFileError: Device config not specified in %s for MCA rank %s".format(expConfigFile,self.rank))
+            raise Exception(f"ExperimentConfigFileError: Device config not specified in {self.expConfigFile} for MCA rank {self.rank}")
 
         if self.device_type == 1:
             self.setConductanceProperties()
             self.setWriteProperties()
             self.setDeviceVariation()
+            self.setReadNoise()
+            self.setNonlinearWrite()
 
         else:
             print("Device type ={}, ignoring device parameters".format(self.device_type))
@@ -83,7 +100,8 @@ class NonRootMCA(BaseMCA):
         if not self.useMPI4MatDist:
             self.comm.Barrier()
         self.acquireLocalA()
-        self.initializeMCA()
+        if self.RE_ENCODE or self._programmed_A is None or not np.array_equal(self._programmed_A, self.A):
+            self.initializeMCA()
 
     def acquireLocalA(self):
         if self.useMPI4MatDist:
@@ -108,6 +126,7 @@ class NonRootMCA(BaseMCA):
     def initializeMCA(self):
         self.meliso_obj.initializeWeights()
         self.setWeightsIncremental(self.A)
+        self._programmed_A = np.copy(self.A)
 
     def setWeights(self,A):
         self.meliso_obj.setWeights(A)
@@ -118,7 +137,7 @@ class NonRootMCA(BaseMCA):
         current_residuals = 0
 
         while j < self.ITER_LIMIT:
-            self.meliso_obj.setWeightsIncremental(A, self.PRECISION)
+            self.meliso_obj.setWeightsIncremental(A, self.WNV_TOLERANCE, self.WNV_VERIFY_READS)
             actualWeights = self.meliso_obj.getWeights()
 
             current_residuals = np.linalg.norm(actualWeights - A)
@@ -127,6 +146,15 @@ class NonRootMCA(BaseMCA):
                     break
             residuals = current_residuals
             j += 1
+
+        dump_dir = os.environ.get("ENCODED_MATRIX_DIR")
+        if dump_dir:
+            os.makedirs(dump_dir, exist_ok=True)
+            encoded = self.meliso_obj.getWeights()
+            out_path = os.path.join(dump_dir, "encoded_rank{}.npy".format(self.rank))
+            np.save(out_path, encoded)
+            print("INFO: NonRootMCA: rank {} dumped post-W&V encoded matrix to {}".format(self.rank, out_path))
+
         return j, current_residuals
 
     def parseRankList(self, rank_list):
@@ -158,7 +186,7 @@ class NonRootMCA(BaseMCA):
                 dc = yaml.safe_load(stream)
                 self.device_config = dc["Device"]
         except:
-            raise Exception("DeviceConfigFileError: Could not open device config file %s".format(device_config_path))
+            raise Exception(f"DeviceConfigFileError: Could not open device config file {device_config_path}")
 
     def setDeviceVariation(self):
         # NL_LTP, NL_LTD,sigmaDtoD,sigmaCtoC
@@ -167,7 +195,22 @@ class NonRootMCA(BaseMCA):
         sigmaDtoD = float(self.device_config["DeviceVariation"]["sigmaDtoD"])
         sigmaCtoC = float(self.device_config["DeviceVariation"]["sigmaCtoC"])
 
-        self.meliso_obj.setDeviceVariation(NL_LTP, NL_LTD, sigmaCtoC, sigmaDtoD)
+        self.meliso_obj.setDeviceVariation(NL_LTP, NL_LTD, sigmaDtoD, sigmaCtoC)
+
+    def setReadNoise(self):
+        # ReadNoise: enabled, sigmaReadNoise (relative sigma of the per-read multiplicative noise).
+        # Left at the C++ defaults (enabled, sigma 0) when the YAML has no ReadNoise block.
+        if "ReadNoise" in self.device_config:
+            rn = self.device_config["ReadNoise"]
+            enabled = int(bool(rn.get("enabled", False)))
+            sigmaReadNoise = float(rn.get("sigmaReadNoise", 0.0))
+            self.meliso_obj.setReadNoise(enabled, sigmaReadNoise)
+
+    def setNonlinearWrite(self):
+        # NonlinearWrite: enabled. Left at the C++ default (enabled) when the YAML has no block.
+        if "NonlinearWrite" in self.device_config:
+            enabled = int(bool(self.device_config["NonlinearWrite"].get("enabled", False)))
+            self.meliso_obj.setNonlinearWrite(enabled)
 
     def setWriteProperties(self):
         writeVoltageLTP = float(self.device_config["WriteProperties"]["writeVoltageLTP"])
@@ -190,37 +233,58 @@ class NonRootMCA(BaseMCA):
             avmc = self.device_config["ConductanceProperties"]["avgMaxConductance"]
             if avmc == "maxConductance":
                 avgMaxConductance = maxConductance
+            else:
+                avgMaxConductance = float(avmc)
         if "avgMinConductance" in self.device_config["ConductanceProperties"].keys():  # ["avgMaxConductance"]
             avmc = self.device_config["ConductanceProperties"]["avgMinConductance"]
             if avmc == "minConductance":
                 avgMinConductance = minConductance
+            else:
+                avgMinConductance = float(avmc)
         if "conductance" in self.device_config["ConductanceProperties"].keys():
             c = self.device_config["ConductanceProperties"]["conductance"]
             if c == "minConductance":
                 conductance = minConductance
+            else:
+                conductance = float(c)
         if "conductancePrev" in self.device_config["ConductanceProperties"].keys():
             cp = self.device_config["ConductanceProperties"]["conductancePrev"]
-            if cp == "conductancePrev":
-                conductancePrev = cp
+            if cp == "conductance":
+                conductancePrev = conductance
+            elif cp == "minConductance":
+                conductancePrev = minConductance
+            else:
+                conductancePrev = float(cp)
 
         self.meliso_obj.setConductanceProperties(maxConductance, minConductance, avgMaxConductance, avgMinConductance,
                                                  conductance, conductancePrev)
 
     
-    def denoiseLeastSquare(self, w, l_dn=1e-12):
+    def denoiseLeastSquare(self, w, l_dn=None, sigma2=0.0):
         """
-        Applying the Least Square denoising method.
+        Second-order denoising (Eq. 10): y = argmin_b ||b - w||^2 + lambda ||D b||^2 = (I + lambda D^T D)^{-1} w,
+        with D the (n-1) x n first-difference matrix (rows b_i - b_{i+1}). The earlier square L also had the
+        last row e_n^T, which added lambda * b_n^2 and pulled the last output towards zero.
+        lambda: l_dn if given; otherwise the minimiser of Stein's unbiased risk estimate
+            R(lambda) = ||(I - H) w||^2 - n sigma2 + 2 sigma2 tr(H),   H = (I + lambda D^T D)^{-1},
+        an unbiased estimate of E||y - b||^2 when w = b + noise of variance sigma2. lambda = 0 (no smoothing,
+        R = n sigma2) is a candidate, so smoothing is applied only when it lowers the estimated error;
+        sigma2 = 0 returns w unchanged.
         """
-        rows = self.A.shape[0]
-
-        I = np.eye(rows)
-        L = np.eye(rows)
-        for i in range(rows - 1):
-            L[i, i + 1] = -1
-        LTL = L.T @ L
-
-        y = np.linalg.solve(I+l_dn*LTL, w) #np.linalg.solve(I + lbda * L @ L.T, w)
-        return y
+        n = w.shape[0]
+        D = np.diff(np.eye(n), axis=0)
+        eig, Q = np.linalg.eigh(D.T @ D)            # H = Q diag(1 / (1 + lambda * eig)) Q^T
+        eig = np.clip(eig, 0.0, None)
+        c = Q.T @ w
+        if l_dn is None:
+            best_risk, l_dn = n * sigma2, 0.0
+            for lam in np.logspace(-4, 6, 101):
+                h = 1.0 / (1.0 + lam * eig)
+                risk = np.sum(((1.0 - h) * c) ** 2) - n * sigma2 + 2.0 * sigma2 * np.sum(h)
+                if risk < best_risk:
+                    best_risk, l_dn = risk, lam
+        self.denoiseLambda = l_dn
+        return Q @ (c / (1.0 + l_dn * eig))
 
     def localMatVec(self, x):
         """
@@ -233,6 +297,20 @@ class NonRootMCA(BaseMCA):
 
         y = RESULT_MULT * self.meliso_obj.getResults()
         
+        return y
+
+    def localMatVecSigned(self, x):
+        """
+        MVM with a signed input vector. The input driver is unsigned: loadInput stores the 16-bit input code as
+        an int and Train.cpp reads its bit-planes ((dInput >> n) & 1), so a negative entry wraps around
+        (-0.003 is applied as +0.997). The input is applied as two unsigned passes, A x = A x+ - A x-; the
+        second pass (and its read energy/latency) only happens when x has a negative entry.
+        """
+        x_pos = np.clip(x, 0.0, None)
+        x_neg = np.clip(-x, 0.0, None)
+        y = self.localMatVec(x_pos)
+        if np.any(x_neg > 0):
+            y = y - self.localMatVec(x_neg)
         return y
 
     def parallelMatVec(self):
@@ -250,10 +328,11 @@ class NonRootMCA(BaseMCA):
         else:
             x = np.empty(self.locCols, dtype=np.float64)
             self.comm.Recv(x, source=self.ROOT_PROCESS_RANK)
-            self.setWeights(self.A)
+            if self._programmed_A is None:   # setMat() normally programmed the tile already
+                self.initializeMCA()
 
             start_time = time.time()
-            self.y = self.localMatVec(x)
+            self.y = self.inputEncoding.apply(self, x)
             end_time = time.time()
             self.matVecTime = end_time - start_time
             print(f"INFO: Simple MatVec Time at Device Rank {self.rank}: {self.matVecTime}")
@@ -327,101 +406,54 @@ class NonRootMCA(BaseMCA):
         return y_corr
 
     def errorCorrection(self):
-        ADMM= False
-        eta = 1e-3
-        rho = 1e-3
+        """
+        MELISO+ error correction (Commun. Eng. 5, 116, 2026):
+          first order  p = v~ - y~ + u,  u = A x~,  y~ = A~ x~,  v~ = A~ x   (Eq. 7)
+          second order y = (I + lambda D^T D)^{-1} p                          (Eq. 10)
+        x~ and A~ are both produced by the adjustable write-and-verify (setWeightsIncremental).
+        With A~ = A + E and x~_i = x + e_i (row i of X~): p_i = a_i^T x - E_i^T e_i, i.e. every first-order
+        term cancels and the remainder is the sum of products of the two encoding errors. x~ has negative
+        entries near x = 0, so all three MVMs use the signed input path.
+        """
+        self._programmed_A = None   # this path re-programs the array with X and A itself
         x = np.empty(self.locCols, dtype=np.float64)
         self.comm.Recv(x, source=self.ROOT_PROCESS_RANK)
         self.acquireLocalX(x)
 
-        samples = self.locCols
         rows = self.A.shape[0]
         cols = self.A.shape[1]
 
-        U_tilde = np.empty((rows, 1), dtype=float)
-
-        V_tilde_a = np.empty((rows, 1), dtype=float)
-
-        V_tilde_x = np.empty((rows, 1), dtype=float)
-
-        lbda = np.zeros((rows, 1), dtype=float).flatten()
-
-        X_itrs = 0
-        A_itrs = 0
-
-        y_a = np.zeros((rows, 1), dtype=float)
-
-        y_x = np.zeros((rows, 1), dtype=float)
-
-        X_tilde = np.copy(self.X)
+        # Encode X~ (every row equals x) with W&V; u_i = <a_i, x~_i>  (u = A x~)
         self.meliso_obj.initializeWeights()
-        X_j, X_res = self.setWeightsIncremental(X_tilde)
-
-        X_itrs = X_itrs + X_j
-
+        X_j, X_res = self.setWeightsIncremental(np.copy(self.X))
         X_tilde = self.meliso_obj.getWeights()
 
+        u = np.empty(rows, dtype=np.float64)
         for i in range(rows):
-            ai = self.A[i, :].flatten()
-            ui_tilde = self.localMatVec(ai).flatten()
-            ui_tilde = self.denoiseLeastSquare(ui_tilde)
-            U_tilde[i] = ui_tilde[i]
+            u[i] = self.localMatVecSigned(self.A[i, :].flatten()).flatten()[i]
 
-        for i in range(rows):
-            ait = self.A[i, :].flatten()
-            vi_tilde = self.localMatVec(ait).flatten()
-            vi_tilde = self.denoiseLeastSquare(vi_tilde)
-            V_tilde_x[i] = vi_tilde[i]
-
-        # # for i in range(rows):
-        r_list = np.random.randint(low=0, high=rows - 1, size=samples)
-        if ADMM:
-            for r in r_list:
-                gradX = 2 * np.dot(X_tilde[r, :], (X_tilde[r, :] - self.X[r, :]))
-                gradX = gradX - (lbda[r] + rho * (y_x[r] - y_a[r])) * (self.A[r, :] - self.A[r, :])
-                X_tilde[r, :] = X_tilde[r, :] + eta * gradX
-
+        # Encode A with W&V; y~_i = <a~_i, x~_i>  (y~ = A~ x~)  and  v~ = A~ x
         self.meliso_obj.initializeWeights()
-        # Optimize for A
         A_j, A_res = self.setWeightsIncremental(self.A)
 
-        A_itrs = A_itrs + A_j
-        #
-        A_tilde = self.meliso_obj.getWeights()
-
+        y_tt = np.empty(rows, dtype=np.float64)
         for i in range(rows):
-            xit = X_tilde[i, :].flatten()
-            vi_tilde = self.localMatVec(xit).flatten()
-            vi_tilde = self.denoiseLeastSquare(vi_tilde)
-            V_tilde_a[i] = vi_tilde[i]
+            y_tt[i] = self.localMatVecSigned(X_tilde[i, :].flatten()).flatten()[i]
 
-        if ADMM:
-            for r in r_list:
-                gradA = 2 * np.dot(A_tilde[r, :], (A_tilde[r, :] - self.A[r, :]))
-                gradA = gradA + (lbda[r] + rho * (y_x[r] - y_a[r])) * (X_tilde[r, :] - self.X[r, :])
-                A_tilde[r, :] = A_tilde[r, :] + eta * gradA
+        v = self.localMatVecSigned(x).flatten()
 
-        y_tilde = self.localMatVec(x)
+        p = v - y_tt + u                        # Eq. 7: the first-order terms cancel
+        # Variance of the second-order remainder E_i^T e_i from the W&V residuals (Frobenius norms):
+        # sigma_A^2 = A_res^2 / (rows*cols), sigma_x^2 = X_res^2 / (rows*cols), Var = cols * sigma_A^2 * sigma_x^2
+        sigma2 = (A_res ** 2 / (rows * cols)) * (X_res ** 2 / (rows * cols)) * cols
+        # Eq. 10, applied once. All-zero rows (tile padding) have a known zero output and are not smoothed.
+        y_corr = np.copy(p)
+        live = np.any(self.A != 0, axis=1)
+        if np.count_nonzero(live) > 1:
+            y_corr[live] = self.denoiseLeastSquare(p[live], l_dn=self.DENOISE_LAMBDA, sigma2=sigma2)
+        self._programmed_A = np.copy(self.A)    # the array now holds A~; a following plain MVM need not re-program
 
-        y_tilde = self.denoiseLeastSquare(y_tilde) #np.linalg.solve(np.eye(rows) + l_dn * LTL, y_tilde)
-
-        for i in range(rows):
-            y_a[i] = y_tilde[i] - V_tilde_a[i] + U_tilde[i]  # + (DAX_tilde[i] + DXA_tilde[i])/2.0
-            y_x[i] = U_tilde[i] - V_tilde_x[i] + y_tilde[i]
-
-            # print(y_a[i]+y_x[i],y_tilde[i],V_tilde_a[i],V_tilde_x[i],U_tilde[i])
-
-        y_a = self.denoiseLeastSquare(y_a) #np.linalg.solve(np.eye(rows) + l_dn * LTL, y_a)
-        y_x = self.denoiseLeastSquare(y_x) #np.linalg.solve(np.eye(rows) + l_dn * LTL, y_x)
-
-        if ADMM:
-            for i in range(rows):
-                lbda[i] = lbda[i] + rho * (y_x[i].flatten() - y_a[i].flatten())
-
-        y_corr = (y_a + y_x)
-
-        y_corr = self.denoiseLeastSquare(y_corr)
-
-        print(f"INFO: Rank = {self.rank} : A_iter : {A_itrs}, X_iter : {X_itrs}: A_res: {A_res}, X_res: {X_res}")
+        print(f"INFO: Rank = {self.rank} : A_iter : {A_j}, X_iter : {X_j}: A_res: {A_res}, X_res: {X_res}, "
+              f"denoise lambda: {self.denoiseLambda}")
 
         return y_corr
